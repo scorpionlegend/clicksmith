@@ -1011,6 +1011,9 @@ impl ClickerApp {
         let listener_spawn = thread::Builder::new()
             .name("clicksmith-input-listener".to_owned())
             .spawn(move || {
+                #[cfg(target_os = "macos")]
+                rdev::set_is_main_thread(false);
+
                 let callback_tx = listener_tx.clone();
                 if let Err(error) = rdev::listen(move |event| {
                     let _ = callback_tx.send(ListenerMessage::Event(event));
