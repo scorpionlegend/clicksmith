@@ -2020,7 +2020,8 @@ impl eframe::App for ClickerApp {
                 });
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut self.random_offset_enabled, "Random offset ±");
-                    ui.add_enabled(
+                    number_field(
+                        ui,
                         self.random_offset_enabled,
                         egui::DragValue::new(&mut self.random_offset_ms)
                             .range(0..=60_000)
@@ -2053,8 +2054,12 @@ impl eframe::App for ClickerApp {
                     ui.label("Click repeat");
                     ui.horizontal(|ui| {
                         ui.radio_value(&mut self.repeat_mode, RepeatMode::Count, "Repeat");
+                        number_field(
+                            ui,
+                            self.repeat_mode == RepeatMode::Count,
+                            egui::DragValue::new(&mut self.repeat_count).range(1..=999_999),
+                        );
                         ui.add_enabled_ui(self.repeat_mode == RepeatMode::Count, |ui| {
-                            ui.add(egui::DragValue::new(&mut self.repeat_count).range(1..=999_999));
                             ui.label("times");
                         });
                     });
@@ -2088,9 +2093,17 @@ impl eframe::App for ClickerApp {
                 if self.cursor_mode == CursorMode::Fixed {
                     ui.horizontal(|ui| {
                         ui.label("X");
-                        ui.add(egui::DragValue::new(&mut self.cursor_x).range(-99_999..=99_999));
+                        number_field(
+                            ui,
+                            true,
+                            egui::DragValue::new(&mut self.cursor_x).range(-99_999..=99_999),
+                        );
                         ui.label("Y");
-                        ui.add(egui::DragValue::new(&mut self.cursor_y).range(-99_999..=99_999));
+                        number_field(
+                            ui,
+                            true,
+                            egui::DragValue::new(&mut self.cursor_y).range(-99_999..=99_999),
+                        );
                     });
                 }
                 if self.pick_armed_at.is_some() {
@@ -2198,8 +2211,107 @@ impl Drop for ClickerApp {
 fn interval_field(ui: &mut egui::Ui, label: &str, value: &mut u32, maximum: u32) {
     ui.vertical(|ui| {
         ui.label(label);
-        ui.add(egui::DragValue::new(value).range(0..=maximum).speed(1));
+        number_field(
+            ui,
+            true,
+            egui::DragValue::new(value).range(0..=maximum).speed(1),
+        );
     });
+}
+
+fn number_field(ui: &mut egui::Ui, enabled: bool, value: egui::DragValue<'_>) -> egui::Response {
+    ui.scope(|ui| {
+        let visuals = &mut ui.style_mut().visuals;
+        let text = if enabled {
+            egui::Color32::BLACK
+        } else {
+            egui::Color32::GRAY
+        };
+        visuals.override_text_color = Some(text);
+        visuals.text_edit_bg_color = Some(egui::Color32::WHITE);
+        visuals.disabled_alpha = 1.0;
+        for widget in [
+            &mut visuals.widgets.noninteractive,
+            &mut visuals.widgets.inactive,
+            &mut visuals.widgets.hovered,
+            &mut visuals.widgets.active,
+            &mut visuals.widgets.open,
+        ] {
+            widget.weak_bg_fill = egui::Color32::WHITE;
+            widget.fg_stroke.color = text;
+        }
+        ui.add_enabled(enabled, value)
+    })
+    .inner
+}
+
+#[cfg(test)]
+mod number_field_tests {
+    use super::*;
+
+    #[test]
+    fn number_fields_stay_white_in_each_interaction_state() {
+        let ctx = egui::Context::default();
+        ctx.set_visuals(egui::Visuals::dark());
+        let mut value = 42;
+        let mut field = None;
+        let mut render = |enabled, events| {
+            let output = ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        field = Some(number_field(ui, enabled, egui::DragValue::new(&mut value)));
+                    });
+                },
+            );
+            let response = field.take().unwrap();
+            let has_white_field = output.shapes.iter().any(|shape| {
+                if let egui::Shape::Rect(rect) = &shape.shape {
+                    rect.fill == egui::Color32::WHITE
+                        && rect.rect.contains(response.rect.center())
+                        && rect.rect.width() <= response.rect.width() + 10.0
+                        && rect.rect.height() <= response.rect.height() + 10.0
+                } else {
+                    false
+                }
+            });
+            assert!(
+                has_white_field,
+                "field should have an opaque white background"
+            );
+            let expected_text = if enabled {
+                egui::Color32::BLACK
+            } else {
+                egui::Color32::GRAY
+            };
+            assert!(output.shapes.iter().any(|shape| {
+                if let egui::Shape::Text(text) = &shape.shape {
+                    text.galley.job.text == "42"
+                        && text
+                            .galley
+                            .job
+                            .sections
+                            .iter()
+                            .all(|section| section.format.color == expected_text)
+                } else {
+                    false
+                }
+            }));
+            response
+        };
+
+        let idle = render(true, vec![]);
+        let hovered = render(true, vec![egui::Event::PointerMoved(idle.rect.center())]);
+        assert!(hovered.hovered());
+        hovered.request_focus();
+        let focused = render(true, vec![]);
+        assert!(focused.has_focus());
+        let disabled = render(false, vec![]);
+        assert!(!disabled.enabled());
+    }
 }
 
 #[cfg(test)]
