@@ -14,11 +14,20 @@ use eframe::egui;
 use enigo::{Button as EnigoButton, Coordinate, Direction, Enigo, Mouse, Settings};
 use rdev::{Button as GlobalButton, Event, EventType, Key};
 
-#[cfg(all(target_os = "windows", feature = "windows-nsis"))]
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "windows", feature = "windows-nsis")
+))]
 use std::io::Read;
 
-#[cfg(all(target_os = "windows", feature = "windows-nsis"))]
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "windows", feature = "windows-nsis")
+))]
 use sha2::{Digest, Sha256};
+
+#[cfg(target_os = "macos")]
+mod macos_update;
 
 #[cfg(all(target_os = "windows", feature = "windows-nsis"))]
 use std::{
@@ -73,12 +82,14 @@ enum UpdateCheckResult {
     DevelopmentBuild,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum UpdateInstallResult {
     Updated,
     UpToDate,
     #[cfg(all(target_os = "windows", feature = "windows-nsis"))]
     InstallerStarted,
+    #[cfg(target_os = "macos")]
+    MacBundleUpdated(std::path::PathBuf),
 }
 
 fn configured_updater(
@@ -129,7 +140,14 @@ fn release_supports_current_platform(release: &self_update::Release) -> bool {
             .iter()
             .any(|asset| asset.name() == WINDOWS_SETUP_ASSET)
     }
-    #[cfg(not(all(target_os = "windows", feature = "windows-nsis")))]
+    #[cfg(all(target_os = "macos", feature = "package-managed"))]
+    {
+        macos_update::release_asset(release).is_ok()
+    }
+    #[cfg(not(any(
+        all(target_os = "windows", feature = "windows-nsis"),
+        all(target_os = "macos", feature = "package-managed")
+    )))]
     {
         release
             .assets()
@@ -166,7 +184,8 @@ fn update_checks_supported() -> bool {
 fn in_app_update_supported() -> bool {
     !cfg!(debug_assertions)
         && (!cfg!(feature = "package-managed")
-            || cfg!(all(target_os = "windows", feature = "windows-nsis")))
+            || cfg!(all(target_os = "windows", feature = "windows-nsis"))
+            || cfg!(target_os = "macos"))
 }
 
 fn release_page_url(version: &str) -> String {
@@ -204,7 +223,14 @@ fn install_package_managed_update(version: &str) -> Result<UpdateInstallResult, 
     {
         install_windows_setup_update(version)
     }
-    #[cfg(not(all(target_os = "windows", feature = "windows-nsis")))]
+    #[cfg(target_os = "macos")]
+    {
+        macos_update::install(version)
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        all(target_os = "windows", feature = "windows-nsis")
+    )))]
     {
         let _ = version;
         Err("Updates for this installation are managed externally".to_owned())
@@ -222,7 +248,10 @@ fn windows_setup_asset(
         .ok_or_else(|| format!("Release does not contain {WINDOWS_SETUP_ASSET}"))
 }
 
-#[cfg(all(target_os = "windows", feature = "windows-nsis"))]
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "windows", feature = "windows-nsis")
+))]
 fn verify_sha256_digest(reader: &mut impl Read, digest: Option<&str>) -> Result<(), String> {
     let digest = digest.ok_or_else(|| {
         "GitHub did not provide an installer checksum; refusing to run it.".to_owned()
@@ -1426,6 +1455,34 @@ impl ClickerApp {
                 self.recording_wait_release = false;
                 std::process::exit(0);
             }
+            #[cfg(target_os = "macos")]
+            Ok(UpdateInstallResult::MacBundleUpdated(bundle)) => {
+                self.status = "Stopping for update…".to_owned();
+                if let Some(worker) = self.worker.take() {
+                    worker.request_stop();
+                    let _ = worker.thread.join();
+                }
+                self.recording_since = None;
+                self.recording_armed_at = None;
+                self.recording_wait_release = false;
+                match std::process::Command::new("/usr/bin/open")
+                    .arg("-n")
+                    .arg(&bundle)
+                    .status()
+                {
+                    Ok(status) if status.success() => std::process::exit(0),
+                    Ok(status) => {
+                        self.update_status = format!(
+                            "Update installed, but restart failed ({status}). Reopen Clicksmith."
+                        );
+                    }
+                    Err(error) => {
+                        self.update_status = format!(
+                            "Update installed, but restart failed: {error}. Reopen Clicksmith."
+                        );
+                    }
+                }
+            }
             Ok(UpdateInstallResult::UpToDate) => {
                 self.available_update = None;
                 self.update_status = "Clicksmith is already up to date.".to_owned();
@@ -2199,6 +2256,7 @@ mod update_channel_tests {
 #[cfg(all(
     test,
     feature = "package-managed",
+    not(target_os = "macos"),
     not(all(target_os = "windows", feature = "windows-nsis"))
 ))]
 mod package_managed_tests {

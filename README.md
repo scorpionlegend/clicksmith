@@ -75,7 +75,7 @@ GitHub releases include:
 
 The Windows and macOS installers are unsigned, so their operating systems may show a security warning. Flatpak uses the Freedesktop 25.08 runtime and X11 access for global input controls; those controls still require an X11 or XWayland session.
 
-Portable `.zip` and `.tar.gz` downloads support in-app updates from Settings, with a choice of stable-only or beta (beta also receives stable releases). The Windows setup installer downloads and runs its SHA-256-verified setup package, then restarts Clicksmith. MSI, macOS, and Linux package-manager installations can check for updates and open the release page, but installation remains managed by their installer or package manager. Android beta access is managed through Google Play testing tracks.
+Portable `.zip` and `.tar.gz` downloads support in-app updates from Settings, with a choice of stable-only or beta (beta also receives stable releases). The Windows setup installer downloads and runs its SHA-256-verified setup package, then restarts Clicksmith. On macOS, the installed app downloads and verifies the matching disk image, replaces its app bundle, and restarts. Copy the app out of the disk image to a writable location such as Applications before updating; updates cannot install from a read-only disk image or a location without write permission. MSI and Linux package-manager installations can check for updates and open the release page, but installation remains managed by their installer or package manager. Android beta access is managed through Google Play testing tracks.
 
 ## License
 

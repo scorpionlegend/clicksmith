@@ -364,16 +364,18 @@ dependencies = [
 
 [[package]]
 name = "clicksmith"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "eframe",
  "enigo",
  "image",
+ "libc",
  "rdev",
  "self_update",
  "semver",
  "serde",
  "sha2 0.10.9",
+ "tempfile",
  "winresource",
 ]
 
