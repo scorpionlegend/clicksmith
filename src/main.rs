@@ -1,6 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::{
+    fs,
+    io::Read,
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -18,12 +21,6 @@ use rdev::{Button as GlobalButton, Event, EventType, Key};
     target_os = "macos",
     all(target_os = "windows", feature = "windows-nsis")
 ))]
-use std::io::Read;
-
-#[cfg(any(
-    target_os = "macos",
-    all(target_os = "windows", feature = "windows-nsis")
-))]
 use sha2::{Digest, Sha256};
 
 #[cfg(target_os = "macos")]
@@ -31,9 +28,8 @@ mod macos_update;
 
 #[cfg(all(target_os = "windows", feature = "windows-nsis"))]
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{File, OpenOptions},
     io::Write,
-    path::Path,
     process::Command,
     time::UNIX_EPOCH,
 };
@@ -767,6 +763,9 @@ enum ListenerMessage {
 }
 
 const SETTINGS_STORAGE_KEY: &str = "clicksmith_settings";
+const THEME_FILE_VERSION: u32 = 1;
+const THEME_FILE_EXTENSION: &str = "clicksmith-theme";
+const MAX_THEME_FILE_SIZE: u64 = 16 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum ThemeChoice {
@@ -865,6 +864,73 @@ struct ThemePalette {
     background: egui::Color32,
     window: egui::Color32,
     accent: egui::Color32,
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ThemeFile {
+    version: u32,
+    background: [u8; 3],
+    accent: [u8; 3],
+}
+
+enum ThemeOperation {
+    Import,
+    Export(ThemeFile),
+}
+
+enum ThemeDialogResult {
+    Imported(ThemeFile),
+    Exported,
+    NoFile,
+}
+
+impl ThemeFile {
+    fn from_settings(settings: &AppSettings) -> Self {
+        Self {
+            version: THEME_FILE_VERSION,
+            background: settings.custom_background,
+            accent: settings.custom_accent,
+        }
+    }
+
+    fn read(path: &Path) -> Result<Self, String> {
+        let file = fs::File::open(path).map_err(|error| error.to_string())?;
+        let mut contents = Vec::new();
+        file.take(MAX_THEME_FILE_SIZE + 1)
+            .read_to_end(&mut contents)
+            .map_err(|error| error.to_string())?;
+        if contents.len() > MAX_THEME_FILE_SIZE as usize {
+            return Err("Theme file is too large.".to_owned());
+        }
+        let theme: Self = serde_json::from_slice(&contents)
+            .map_err(|error| format!("Invalid theme file: {error}"))?;
+        if theme.version != THEME_FILE_VERSION {
+            return Err(format!(
+                "Unsupported theme file version: {}.",
+                theme.version
+            ));
+        }
+        Ok(theme)
+    }
+
+    fn write(&self, path: &Path) -> Result<(), String> {
+        if !path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case(THEME_FILE_EXTENSION))
+        {
+            return Err("Choose a filename ending in .clicksmith-theme.".to_owned());
+        }
+        let contents = serde_json::to_vec_pretty(self).map_err(|error| error.to_string())?;
+        fs::write(path, contents).map_err(|error| error.to_string())
+    }
+
+    fn apply(self, settings: &mut AppSettings) {
+        settings.custom_background = self.background;
+        settings.custom_accent = self.accent;
+        settings.theme = ThemeChoice::Custom;
+    }
 }
 
 impl AppSettings {
@@ -1006,6 +1072,8 @@ struct ClickerApp {
     settings: AppSettings,
     applied_always_on_top: Option<bool>,
     settings_focus_pending: bool,
+    theme_status: Option<String>,
+    theme_dialog_rx: Option<Receiver<Result<ThemeDialogResult, String>>>,
     update_status: String,
     update_check_rx: Option<Receiver<Result<UpdateCheckResult, String>>>,
     update_install_rx: Option<Receiver<Result<UpdateInstallResult, String>>>,
@@ -1089,6 +1157,8 @@ impl ClickerApp {
             settings,
             applied_always_on_top: None,
             settings_focus_pending: false,
+            theme_status: None,
+            theme_dialog_rx: None,
             update_status,
             update_check_rx: None,
             update_install_rx: None,
@@ -1666,6 +1736,63 @@ impl ClickerApp {
         self.applied_always_on_top = Some(self.settings.always_on_top);
     }
 
+    fn start_theme_dialog<F>(&mut self, future: F, operation: ThemeOperation, ctx: &egui::Context)
+    where
+        F: std::future::Future<Output = Option<rfd::FileHandle>> + Send + 'static,
+    {
+        let (sender, receiver) = mpsc::channel();
+        let ctx = ctx.clone();
+        match thread::Builder::new()
+            .name("clicksmith-theme-file".to_owned())
+            .spawn(move || {
+                let result = match (operation, pollster::block_on(future)) {
+                    (_, None) => Ok(ThemeDialogResult::NoFile),
+                    (ThemeOperation::Import, Some(file)) => ThemeFile::read(file.path())
+                        .map(ThemeDialogResult::Imported)
+                        .map_err(|error| format!("Could not import theme: {error}")),
+                    (ThemeOperation::Export(theme), Some(file)) => theme
+                        .write(file.path())
+                        .map(|()| ThemeDialogResult::Exported)
+                        .map_err(|error| format!("Could not export theme: {error}")),
+                };
+                let _ = sender.send(result);
+                ctx.request_repaint();
+            }) {
+            Ok(_) => {
+                self.theme_dialog_rx = Some(receiver);
+                self.theme_status = Some("Choose a theme file.".to_owned());
+            }
+            Err(error) => {
+                self.theme_status = Some(format!("Could not start theme file dialog: {error}"));
+            }
+        }
+    }
+
+    fn poll_theme_dialog(&mut self) {
+        let Some(receiver) = &self.theme_dialog_rx else {
+            return;
+        };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err("Theme file dialog stopped unexpectedly.".to_owned())
+            }
+        };
+        self.theme_dialog_rx = None;
+        self.theme_status = Some(match result {
+            Ok(ThemeDialogResult::Imported(theme)) => {
+                theme.apply(&mut self.settings);
+                "Theme imported.".to_owned()
+            }
+            Ok(ThemeDialogResult::Exported) => "Theme exported.".to_owned(),
+            Ok(ThemeDialogResult::NoFile) => {
+                "No file selected, or the file dialog could not open.".to_owned()
+            }
+            Err(error) => error,
+        });
+    }
+
     fn show_settings_page(&mut self, ui: &mut egui::Ui) -> bool {
         let mut request_update_check = false;
         let mut request_update_install = false;
@@ -1707,6 +1834,38 @@ impl ClickerApp {
             });
             self.settings.custom_background = [background.r(), background.g(), background.b()];
             self.settings.custom_accent = [accent.r(), accent.g(), accent.b()];
+        }
+
+        ui.add_enabled_ui(self.theme_dialog_rx.is_none(), |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("Import theme").clicked() {
+                    let dialog = rfd::AsyncFileDialog::new()
+                        .add_filter("Clicksmith theme", &[THEME_FILE_EXTENSION, "json"])
+                        .pick_file();
+                    self.start_theme_dialog(dialog, ThemeOperation::Import, ui.ctx());
+                }
+                if ui
+                    .add_enabled(
+                        self.settings.theme == ThemeChoice::Custom,
+                        egui::Button::new("Export theme"),
+                    )
+                    .on_disabled_hover_text("Select Custom colors to export a theme.")
+                    .clicked()
+                {
+                    let dialog = rfd::AsyncFileDialog::new()
+                        .add_filter("Clicksmith theme", &[THEME_FILE_EXTENSION])
+                        .set_file_name("clicksmith.clicksmith-theme")
+                        .save_file();
+                    self.start_theme_dialog(
+                        dialog,
+                        ThemeOperation::Export(ThemeFile::from_settings(&self.settings)),
+                        ui.ctx(),
+                    );
+                }
+            });
+        });
+        if let Some(status) = &self.theme_status {
+            ui.label(status);
         }
 
         ui.label("Text color adjusts automatically for contrast.");
@@ -1876,13 +2035,17 @@ impl ClickerApp {
                     egui::Window::new("Clicksmith — Settings")
                         .open(&mut open)
                         .show(settings_ctx, |ui| {
-                            close_clicked = self.show_settings_page(ui);
+                            egui::ScrollArea::vertical().show(ui, |ui| {
+                                close_clicked = self.show_settings_page(ui);
+                            });
                         });
                     close_clicked || !open
                 } else {
                     let mut close_clicked = false;
                     egui::CentralPanel::default().show(settings_ctx, |ui| {
-                        close_clicked = self.show_settings_page(ui);
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            close_clicked = self.show_settings_page(ui);
+                        });
                     });
                     close_clicked
                 };
@@ -1995,6 +2158,7 @@ impl ClickerApp {
 impl eframe::App for ClickerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.update_worker();
+        self.poll_theme_dialog();
         self.poll_update_check();
         self.poll_update_install();
         self.check_scheduled_updates();
@@ -2243,6 +2407,86 @@ fn number_field(ui: &mut egui::Ui, enabled: bool, value: egui::DragValue<'_>) ->
         ui.add_enabled(enabled, value)
     })
     .inner
+}
+
+#[cfg(test)]
+mod theme_file_tests {
+    use super::*;
+
+    #[test]
+    fn custom_theme_round_trips_without_changing_other_settings() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("theme.clicksmith-theme");
+        let source = AppSettings {
+            theme: ThemeChoice::Custom,
+            custom_background: [0, 40, 255],
+            custom_accent: [200, 1, 128],
+            ..Default::default()
+        };
+        let exported = ThemeFile::from_settings(&source);
+        exported.write(&path).unwrap();
+        let imported = ThemeFile::read(&path).unwrap();
+        assert_eq!(imported, exported);
+        let legacy_path = directory.path().join("theme.json");
+        fs::copy(&path, &legacy_path).unwrap();
+        assert_eq!(ThemeFile::read(&legacy_path).unwrap(), exported);
+
+        let mut destination = AppSettings {
+            theme: ThemeChoice::Black,
+            hours: 12,
+            always_on_top: true,
+            ..Default::default()
+        };
+        imported.apply(&mut destination);
+        assert_eq!(destination.theme, ThemeChoice::Custom);
+        assert_eq!(destination.custom_background, source.custom_background);
+        assert_eq!(destination.custom_accent, source.custom_accent);
+        assert_eq!(destination.hours, 12);
+        assert!(destination.always_on_top);
+    }
+
+    #[test]
+    fn rejects_invalid_or_unreadable_theme_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("theme.clicksmith-theme");
+        assert!(ThemeFile::read(&path).is_err());
+
+        for contents in [
+            r#"{"version":2,"background":[1,2,3],"accent":[4,5,6]}"#,
+            r#"{"version":1,"background":[1,2,3],"accent":[4,5,256]}"#,
+            r#"{"version":1,"background":[1,2],"accent":[4,5,6]}"#,
+            r#"{"version":1,"background":[1,2,3]}"#,
+            r#"{"version":1,"background":[1,2,3],"accent":[4,5,6],"extra":true}"#,
+            "not json",
+        ] {
+            fs::write(&path, contents).unwrap();
+            assert!(ThemeFile::read(&path).is_err(), "{contents}");
+        }
+
+        fs::write(&path, vec![b' '; MAX_THEME_FILE_SIZE as usize + 1]).unwrap();
+        assert!(ThemeFile::read(&path).unwrap_err().contains("too large"));
+        let invalid_path = directory.path().join("theme");
+        assert!(
+            ThemeFile::from_settings(&AppSettings::default())
+                .write(&invalid_path)
+                .is_err()
+        );
+        assert!(!invalid_path.exists());
+        let json_path = directory.path().join("theme.json");
+        assert!(
+            ThemeFile::from_settings(&AppSettings::default())
+                .write(&json_path)
+                .is_err()
+        );
+        assert!(!json_path.exists());
+        let directory_path = directory.path().join("folder.clicksmith-theme");
+        fs::create_dir(&directory_path).unwrap();
+        assert!(
+            ThemeFile::from_settings(&AppSettings::default())
+                .write(&directory_path)
+                .is_err()
+        );
+    }
 }
 
 #[cfg(test)]

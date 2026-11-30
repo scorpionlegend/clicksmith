@@ -13,12 +13,14 @@ A native desktop auto clicker written in Rust, with a separate native Android ap
 - Pick a target location with a click anywhere on screen.
 - Toggle clicking with a configurable global F6–F12 hotkey.
 - Record mouse click positions and timing, then play the sequence back.
-- Choose separate Black and Pink themes, other presets, or custom background and accent colors. Text contrast adjusts automatically, text fields stay white, and appearance and click settings persist between launches.
+- Choose separate Black and Pink themes, other presets, or custom background and accent colors. Export custom themes and import them on another desktop. Text contrast adjusts automatically, text fields stay white, and appearance and click settings persist between launches.
 - Keep the main window on top of other windows.
 - Check for GitHub releases from Settings, or opt into hourly checks with a prompt to install or open the release page.
 - Choose a stable or beta update channel on desktop. Beta includes stable releases; Android updates remain managed by Google Play.
 
 The main window opens at a minimum of 720 × 760 points and can be resized larger or maximized to fit your display.
+
+In Settings, select **Custom colors** and use **Export theme** to save the background and accent colors in a `.clicksmith-theme` file. **Import theme** loads that file and selects Custom colors; it does not change click or other settings. Previously exported `.json` theme files can also be imported. Imported colors persist like other appearance settings. On Linux, the file dialogs require a working XDG desktop portal.
 
 ## Android
 
