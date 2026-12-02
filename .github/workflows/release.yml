@@ -98,7 +98,14 @@ jobs:
         if: runner.os == 'Linux'
         env:
           APPIMAGE_EXTRACT_AND_RUN: '1'
-        run: cargo packager --release --formats appimage
+          XDG_CACHE_HOME: ${{ runner.temp }}/clicksmith-packager-cache
+        run: |
+          umask 022
+          appimage_tools="$XDG_CACHE_HOME/.cargo-packager/AppImage"
+          mkdir -p "$appimage_tools"
+          curl --fail --location --retry 3 https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64 -o "$appimage_tools/AppRun-x86_64"
+          chmod 755 "$appimage_tools/AppRun-x86_64"
+          cargo packager --release --formats appimage
       - name: Install RPM packager
         if: runner.os == 'Linux'
         run: cargo install cargo-generate-rpm --locked --version 0.21.1
