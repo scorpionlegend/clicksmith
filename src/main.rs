@@ -1084,7 +1084,6 @@ struct ClickerApp {
     recording_armed_at: Option<SystemTime>,
     recording_wait_release: bool,
     pick_armed_at: Option<SystemTime>,
-    pick_wait_release: bool,
     recorded: Vec<RecordedClick>,
     last_pointer: (i32, i32),
     listener_rx: Receiver<ListenerMessage>,
@@ -1096,14 +1095,6 @@ struct ClickerApp {
 
 impl ClickerApp {
     fn new(storage: Option<&dyn eframe::Storage>) -> Self {
-        let settings: AppSettings = storage
-            .and_then(|storage| eframe::get_value(storage, SETTINGS_STORAGE_KEY))
-            .unwrap_or_default();
-        let next_auto_update_check = if settings.auto_update_enabled && update_checks_supported() {
-            Some(Instant::now())
-        } else {
-            None
-        };
         let (listener_tx, listener_rx) = mpsc::channel();
         let listener_spawn = thread::Builder::new()
             .name("clicksmith-input-listener".to_owned())
@@ -1121,6 +1112,22 @@ impl ClickerApp {
         let listener_error = listener_spawn
             .err()
             .map(|error| format!("Could not start the global input listener: {error}"));
+        Self::with_listener(storage, listener_rx, listener_error)
+    }
+
+    fn with_listener(
+        storage: Option<&dyn eframe::Storage>,
+        listener_rx: Receiver<ListenerMessage>,
+        listener_error: Option<String>,
+    ) -> Self {
+        let settings: AppSettings = storage
+            .and_then(|storage| eframe::get_value(storage, SETTINGS_STORAGE_KEY))
+            .unwrap_or_default();
+        let next_auto_update_check = if settings.auto_update_enabled && update_checks_supported() {
+            Some(Instant::now())
+        } else {
+            None
+        };
         let update_status = if cfg!(debug_assertions) {
             "Update checks are disabled in debug builds.".to_owned()
         } else if settings.auto_update_enabled {
@@ -1169,7 +1176,6 @@ impl ClickerApp {
             recording_armed_at: None,
             recording_wait_release: false,
             pick_armed_at: None,
-            pick_wait_release: false,
             recorded: Vec::new(),
             last_pointer: (0, 0),
             listener_rx,
@@ -1289,6 +1295,15 @@ impl ClickerApp {
         self.status = format!("Recorded {} clicks", self.recorded.len());
     }
 
+    fn start_picking(&mut self) {
+        self.handle_listener_events();
+        if self.worker.is_some() || self.listener_error.is_some() {
+            return;
+        }
+        self.pick_armed_at = Some(SystemTime::now());
+        self.status = "Click any screen location to pick it".to_owned();
+    }
+
     fn handle_global_event(&mut self, event: Event) {
         match event.event_type {
             EventType::MouseMove { x, y } => {
@@ -1300,7 +1315,6 @@ impl ClickerApp {
                 if self
                     .pick_armed_at
                     .is_some_and(|armed_at| event.time > armed_at)
-                    && !self.pick_wait_release
                 {
                     self.cursor_mode = CursorMode::Fixed;
                     self.cursor_x = x;
@@ -1347,10 +1361,6 @@ impl ClickerApp {
                     self.recording_since = Some(event.time);
                     self.recording_armed_at = Some(event.time);
                 }
-                if self.pick_wait_release {
-                    self.pick_wait_release = false;
-                    self.pick_armed_at = Some(event.time);
-                }
             }
             EventType::Wheel { .. } => {}
         }
@@ -1362,6 +1372,7 @@ impl ClickerApp {
                 ListenerMessage::Event(event) => self.handle_global_event(event),
                 ListenerMessage::Error(error) => {
                     self.listener_error = Some(error.clone());
+                    self.pick_armed_at = None;
                     self.status = format!("Global input listener unavailable: {error}");
                 }
             }
@@ -2246,12 +2257,13 @@ impl eframe::App for ClickerApp {
                     );
                     ui.radio_value(&mut self.cursor_mode, CursorMode::Fixed, "Fixed location");
                     if ui
-                        .add_enabled(self.worker.is_none(), egui::Button::new("Pick location"))
+                        .add_enabled(
+                            self.worker.is_none() && self.listener_error.is_none(),
+                            egui::Button::new("Pick location"),
+                        )
                         .clicked()
                     {
-                        self.pick_armed_at = None;
-                        self.pick_wait_release = true;
-                        self.status = "Click any screen location to pick it".to_owned();
+                        self.start_picking();
                     }
                 });
                 if self.cursor_mode == CursorMode::Fixed {
@@ -2407,6 +2419,142 @@ fn number_field(ui: &mut egui::Ui, enabled: bool, value: egui::DragValue<'_>) ->
         ui.add_enabled(enabled, value)
     })
     .inner
+}
+
+#[cfg(test)]
+mod location_picker_tests {
+    use super::*;
+
+    fn event(time: SystemTime, event_type: EventType) -> Event {
+        Event {
+            time,
+            name: None,
+            event_type,
+        }
+    }
+
+    #[test]
+    fn picks_first_click_regardless_of_when_button_release_is_processed() {
+        for release_before_arming in [true, false] {
+            let (_tx, rx) = mpsc::channel();
+            let mut app = ClickerApp::with_listener(None, rx, None);
+            let release = EventType::ButtonRelease(GlobalButton::Left);
+            if release_before_arming {
+                app.handle_global_event(event(SystemTime::now(), release));
+            }
+            app.start_picking();
+            let armed_at = app.pick_armed_at.unwrap();
+            if !release_before_arming {
+                app.handle_global_event(event(armed_at, release));
+            }
+            app.handle_global_event(event(
+                armed_at + Duration::from_millis(1),
+                EventType::MouseMove {
+                    x: -124.0,
+                    y: 567.0,
+                },
+            ));
+            app.handle_global_event(event(
+                armed_at + Duration::from_millis(2),
+                EventType::ButtonPress(GlobalButton::Left),
+            ));
+
+            assert_eq!(app.cursor_mode, CursorMode::Fixed);
+            assert_eq!((app.cursor_x, app.cursor_y), (-124, 567));
+            assert!(app.pick_armed_at.is_none());
+            assert_eq!(app.status, "Picked location: X -124, Y 567");
+
+            app.handle_global_event(event(
+                armed_at + Duration::from_millis(3),
+                EventType::MouseMove { x: 10.0, y: 20.0 },
+            ));
+            app.handle_global_event(event(
+                armed_at + Duration::from_millis(4),
+                EventType::ButtonPress(GlobalButton::Left),
+            ));
+            assert_eq!((app.cursor_x, app.cursor_y), (-124, 567));
+        }
+    }
+
+    #[test]
+    fn ignores_queued_clicks_from_before_picker_activation() {
+        let (_tx, rx) = mpsc::channel();
+        let mut app = ClickerApp::with_listener(None, rx, None);
+        app.start_picking();
+        let armed_at = app.pick_armed_at.unwrap();
+        app.handle_global_event(event(
+            armed_at - Duration::from_millis(1),
+            EventType::ButtonPress(GlobalButton::Left),
+        ));
+        assert!(app.pick_armed_at.is_some());
+        assert_ne!(app.status, "Picked location: X 0, Y 0");
+
+        app.handle_global_event(event(
+            armed_at + Duration::from_millis(1),
+            EventType::MouseMove { x: 42.0, y: 84.0 },
+        ));
+        app.handle_global_event(event(
+            armed_at + Duration::from_millis(2),
+            EventType::ButtonPress(GlobalButton::Left),
+        ));
+        assert_eq!((app.cursor_x, app.cursor_y), (42, 84));
+        assert!(app.pick_armed_at.is_none());
+    }
+
+    #[test]
+    fn processes_pending_pick_before_arming_again() {
+        let (tx, rx) = mpsc::channel();
+        let mut app = ClickerApp::with_listener(None, rx, None);
+        app.start_picking();
+        let now = SystemTime::now();
+        app.pick_armed_at = Some(now - Duration::from_secs(3));
+        for event_type in [
+            EventType::MouseMove { x: 42.0, y: 84.0 },
+            EventType::ButtonPress(GlobalButton::Left),
+        ] {
+            tx.send(ListenerMessage::Event(event(
+                now - Duration::from_secs(2),
+                event_type,
+            )))
+            .unwrap();
+        }
+
+        app.start_picking();
+        assert_eq!((app.cursor_x, app.cursor_y), (42, 84));
+        assert!(app.pick_armed_at.is_some());
+
+        let armed_at = app.pick_armed_at.unwrap();
+        for event_type in [
+            EventType::MouseMove { x: -12.0, y: 300.0 },
+            EventType::ButtonPress(GlobalButton::Left),
+        ] {
+            tx.send(ListenerMessage::Event(event(
+                armed_at + Duration::from_millis(1),
+                event_type,
+            )))
+            .unwrap();
+        }
+        app.handle_listener_events();
+        assert_eq!((app.cursor_x, app.cursor_y), (-12, 300));
+        assert_eq!(app.cursor_mode, CursorMode::Fixed);
+        assert!(app.pick_armed_at.is_none());
+    }
+
+    #[test]
+    fn does_not_arm_if_listener_has_failed() {
+        let (tx, rx) = mpsc::channel();
+        let mut app = ClickerApp::with_listener(None, rx, None);
+        tx.send(ListenerMessage::Error("listener failed".to_owned()))
+            .unwrap();
+
+        app.start_picking();
+
+        assert!(app.pick_armed_at.is_none());
+        assert_eq!(
+            app.status,
+            "Global input listener unavailable: listener failed"
+        );
+    }
 }
 
 #[cfg(test)]

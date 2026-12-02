@@ -10,7 +10,7 @@ A native desktop auto clicker written in Rust, with a separate native Android ap
 - Choose left, right, or middle mouse button and single, double, or triple clicks.
 - Repeat a fixed number of times or keep clicking until stopped.
 - Click at the current pointer location or choose fixed screen coordinates.
-- Pick a target location with a click anywhere on screen.
+- Pick a target location with a click anywhere on screen; the selected coordinates become the fixed location.
 - Toggle clicking with a configurable global F6–F12 hotkey.
 - Record mouse click positions and timing, then play the sequence back.
 - Choose separate Black and Pink themes, other presets, or custom background and accent colors. Export custom themes and import them on another desktop. Text contrast adjusts automatically, text fields stay white, and appearance and click settings persist between launches.
@@ -52,7 +52,7 @@ cargo run --release
 ## Platform notes
 
 - **Windows:** Global keyboard and mouse hooks can be affected by application permissions and privilege level. Run this app at the same privilege level as the target application.
-- **macOS:** Grant Accessibility permission to the app or terminal used to launch it when macOS asks.
+- **macOS:** Grant Accessibility and, if requested, Input Monitoring permission to the app or terminal used to launch it. Global hotkeys, picking, and recording require the global input listener.
 - **Linux:** Global hotkeys, picking, and recording use X11 events. The default mouse backend uses X11; Wayland support for global input capture is not provided by the listener, so those features require an X11 session or XWayland. Input simulation under Wayland may also be restricted by the compositor.
 
 The clicker is designed for normal desktop automation. Some applications, elevated windows, games, and secure desktops may block simulated input.
