@@ -52,7 +52,7 @@ cargo run --release
 ## Platform notes
 
 - **Windows:** Global keyboard and mouse hooks can be affected by application permissions and privilege level. Run this app at the same privilege level as the target application.
-- **macOS:** Grant Accessibility and, if requested, Input Monitoring permission to the app or terminal used to launch it. Global hotkeys, picking, and recording require the global input listener.
+- **macOS:** Grant Accessibility and Input Monitoring permission to the app or terminal used to launch it, then restart Clicksmith. Global hotkeys, picking, and recording require the global input listener. If the function keys control media or system features, hold Fn/Globe with the selected key or enable standard function keys in macOS Keyboard settings.
 - **Linux:** Global hotkeys, picking, and recording use X11 events. The default mouse backend uses X11; Wayland support for global input capture is not provided by the listener, so those features require an X11 session or XWayland. Input simulation under Wayland may also be restricted by the compositor.
 
 The clicker is designed for normal desktop automation. Some applications, elevated windows, games, and secure desktops may block simulated input.

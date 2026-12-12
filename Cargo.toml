@@ -1,6 +1,6 @@
 [package]
 name = "clicksmith"
-version = "0.2.5"
+version = "0.2.6"
 edition = "2024"
 rust-version = "1.88"
 description = "A cross-platform mouse auto clicker written in Rust"
@@ -30,6 +30,9 @@ pollster = "0.4"
 libc = "0.2"
 sha2 = "0.10.9"
 tempfile = "3"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+winapi = { version = "0.3", features = ["errhandlingapi", "winuser"] }
 
 [build-dependencies]
 winresource = { version = "0.1.34", default-features = false }

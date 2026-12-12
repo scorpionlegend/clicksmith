@@ -24,7 +24,12 @@ use rdev::{Button as GlobalButton, Event, EventType, Key};
 use sha2::{Digest, Sha256};
 
 #[cfg(target_os = "macos")]
+mod macos_listener;
+#[cfg(target_os = "macos")]
 mod macos_update;
+
+#[cfg(target_os = "windows")]
+mod windows_listener;
 
 #[cfg(all(target_os = "windows", feature = "windows-nsis"))]
 use std::{
@@ -1064,7 +1069,7 @@ struct ClickerApp {
     cursor_y: i32,
     hotkey: Hotkey,
     hotkey_enabled: bool,
-    hotkey_down: bool,
+    hotkey_down: Option<Key>,
     hotkey_last_toggled: Option<Instant>,
     show_hotkey_settings: bool,
     show_recorder: bool,
@@ -1099,15 +1104,20 @@ impl ClickerApp {
         let listener_spawn = thread::Builder::new()
             .name("clicksmith-input-listener".to_owned())
             .spawn(move || {
-                #[cfg(target_os = "macos")]
-                rdev::set_is_main_thread(false);
-
                 let callback_tx = listener_tx.clone();
-                if let Err(error) = rdev::listen(move |event| {
+                let callback = move |event| {
                     let _ = callback_tx.send(ListenerMessage::Event(event));
-                }) {
-                    let _ = listener_tx.send(ListenerMessage::Error(format!("{error:?}")));
-                }
+                };
+                #[cfg(target_os = "windows")]
+                let result = windows_listener::listen(callback);
+                #[cfg(target_os = "macos")]
+                let result = macos_listener::listen(callback);
+                #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+                let result = rdev::listen(callback).map_err(|error| format!("{error:?}"));
+                let error = result
+                    .err()
+                    .unwrap_or_else(|| "The global input listener stopped".to_owned());
+                let _ = listener_tx.send(ListenerMessage::Error(error));
             });
         let listener_error = listener_spawn
             .err()
@@ -1156,7 +1166,7 @@ impl ClickerApp {
             cursor_y: settings.cursor_y,
             hotkey: settings.hotkey,
             hotkey_enabled: settings.hotkey_enabled,
-            hotkey_down: false,
+            hotkey_down: None,
             hotkey_last_toggled: None,
             show_hotkey_settings: false,
             show_recorder: false,
@@ -1340,8 +1350,9 @@ impl ClickerApp {
                 if key == Key::Escape && self.recording_since.is_some() {
                     self.stop_recording();
                 }
-                if self.hotkey_enabled && key == self.hotkey.key() && !self.hotkey_down {
-                    self.hotkey_down = true;
+                if self.hotkey_enabled && key == self.hotkey.key() && self.hotkey_down != Some(key)
+                {
+                    self.hotkey_down = Some(key);
                     let now = Instant::now();
                     let debounced = self
                         .hotkey_last_toggled
@@ -1352,9 +1363,10 @@ impl ClickerApp {
                     }
                 }
             }
-            EventType::KeyRelease(_) => {
-                self.hotkey_down = false;
+            EventType::KeyRelease(key) if self.hotkey_down == Some(key) => {
+                self.hotkey_down = None;
             }
+            EventType::KeyRelease(_) => {}
             EventType::ButtonRelease(_) => {
                 if self.recording_wait_release {
                     self.recording_wait_release = false;
@@ -2337,10 +2349,10 @@ impl eframe::App for ClickerApp {
                 ui.separator();
                 ui.label(&self.status);
             });
-            if self.listener_error.is_some() {
+            if let Some(error) = &self.listener_error {
                 ui.colored_label(
                     egui::Color32::LIGHT_RED,
-                    "Global controls unavailable. Check input permissions or use the buttons.",
+                    format!("Global controls unavailable: {error}"),
                 );
             }
             ui.add_space(4.0);
@@ -2554,6 +2566,65 @@ mod location_picker_tests {
             app.status,
             "Global input listener unavailable: listener failed"
         );
+    }
+}
+
+#[cfg(test)]
+mod hotkey_tests {
+    use super::*;
+
+    fn event(event_type: EventType) -> Event {
+        Event {
+            time: SystemTime::now(),
+            name: None,
+            event_type,
+        }
+    }
+
+    #[test]
+    fn hotkey_stops_worker_once_per_press() {
+        let (_tx, rx) = mpsc::channel();
+        let mut app = ClickerApp::with_listener(None, rx, None);
+        let (stop, stop_rx) = mpsc::channel();
+        let (result_tx, result) = mpsc::channel();
+        let thread = thread::spawn(move || {
+            stop_rx.recv().unwrap();
+            let _ = result_tx.send(None);
+        });
+        app.worker = Some(Worker {
+            stop,
+            thread,
+            clicks: Arc::new(AtomicU64::new(0)),
+            result,
+        });
+
+        app.handle_global_event(event(EventType::KeyPress(Key::F6)));
+        assert!(app.worker.is_none());
+        assert_eq!(app.status, "Stopped");
+        app.handle_global_event(event(EventType::KeyRelease(Key::ShiftLeft)));
+        app.handle_global_event(event(EventType::KeyPress(Key::F6)));
+        assert_eq!(app.status, "Stopped");
+        assert_eq!(app.hotkey_down, Some(Key::F6));
+
+        app.hotkey = Hotkey::F7;
+        app.handle_global_event(event(EventType::KeyRelease(Key::F6)));
+        assert_eq!(app.hotkey_down, None);
+    }
+
+    #[test]
+    fn enabled_hotkey_dispatches_start_and_disabled_hotkey_does_not() {
+        let (_tx, rx) = mpsc::channel();
+        let mut app = ClickerApp::with_listener(None, rx, None);
+        app.recording_since = Some(SystemTime::now());
+        app.hotkey_enabled = false;
+        app.handle_global_event(event(EventType::KeyPress(Key::F6)));
+        assert_eq!(app.status, "Ready");
+
+        app.hotkey_enabled = true;
+        app.handle_global_event(event(EventType::KeyPress(Key::F6)));
+        assert_eq!(app.status, "Stop recording before starting the clicker");
+        app.handle_global_event(event(EventType::KeyRelease(Key::F6)));
+        assert_eq!(app.hotkey_down, None);
     }
 }
 
